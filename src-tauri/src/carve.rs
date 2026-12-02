@@ -3,6 +3,7 @@
 //! this assumes the file is stored in one piece — true for most files on a not-too-fragmented disk.
 
 use std::collections::BTreeSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -277,6 +278,9 @@ pub struct Carved {
     pub ext: &'static str,
     /// lies in clusters a live file uses on a readable NTFS volume, i.e. the file was not deleted
     pub exists: bool,
+    /// fingerprint of the first 4 KiB: same ext + size + hash = the same file found twice.
+    /// 53 bits so it survives a JS number.
+    pub hash: u64,
 }
 
 #[derive(Serialize, Debug)]
@@ -331,7 +335,15 @@ pub fn scan(r: &mut dyn BlockReader, ranges: &[(u64, u64)], ctl: &Control, mut o
                 if let Some((size, ext)) = measure(&mut c, pos, &h) {
                     let exists = allocs.iter().find_map(|a| a.in_use(pos)).unwrap_or(false);
                     p.found += !exists as usize;
-                    files.push(Carved { offset: pos, size, ext, exists });
+                    let k = size.min(4096) as usize;
+                    let mut h = DefaultHasher::new();
+                    if i + k <= n as usize {
+                        chunk[i..i + k].hash(&mut h);
+                    } else {
+                        let b = c.get(pos, k);
+                        b[..b.len().min(k)].hash(&mut h);
+                    }
+                    files.push(Carved { offset: pos, size, ext, exists, hash: h.finish() >> 11 });
                     next_free = pos + size;
                     pos = next_free.div_ceil(ss) * ss;
                 } else {
@@ -481,6 +493,18 @@ mod tests {
         want.sort();
         assert_eq!(got, want);
         assert_eq!((o.bad_sectors, o.cancelled), (0, false));
+    }
+
+    #[test]
+    fn copies_of_one_file_share_a_hash() {
+        // second copy straddles the 1 MiB sweep chunk, so its head comes from the cursor
+        let mut r = disk(&[(4096, jpg()), ((1 << 20) - 512, jpg()), (2 << 20, png())]);
+        let o = scan(&mut r, &[], &Control::default(), |_| {});
+        let h: Vec<_> = o.files.iter().map(|f| f.hash).collect();
+        assert_eq!(h.len(), 3);
+        assert_eq!(h[0], h[1]);
+        assert_ne!(h[0], h[2]);
+        assert!(h.iter().all(|h| *h < 1 << 53));
     }
 
     #[test]

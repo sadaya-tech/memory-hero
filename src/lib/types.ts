@@ -104,6 +104,8 @@ export interface FoundFile {
   modified: number | null;
   deleted: boolean;
   chance: RecoveryChance;
+  /** Deep Scan only: content fingerprint for spotting copies (absent in older sessions) */
+  hash?: number;
 }
 
 export interface QuickScanOutcome {
@@ -122,7 +124,7 @@ export interface RecoverOutcome {
 /** src-tauri/src/carve.rs */
 export interface DeepScanOutcome {
   /** exists: in clusters a live file uses on a readable NTFS volume (not deleted) */
-  files: { offset: number; size: number; ext: string; exists: boolean }[];
+  files: { offset: number; size: number; ext: string; exists: boolean; hash: number }[];
   badSectors: number;
   cancelled: boolean;
 }

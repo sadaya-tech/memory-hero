@@ -12,6 +12,7 @@ import { FilePreview } from "@/components/FilePreview";
 import { FolderInput } from "@/components/FolderInput";
 import { ASSUMED_BYTES_PER_SEC, Running } from "@/components/disk/LostPartitionScan";
 import { destProblem } from "@/lib/dest";
+import { dedupe, extOf, kindLabel, kindOf, type Kind } from "@/lib/filetype";
 import { formatBytes, formatDuration } from "@/lib/format";
 import { locale, t } from "@/lib/i18n";
 import { parseSession, sessionDisk, sessionName, type Session } from "@/lib/session";
@@ -80,7 +81,7 @@ function volumesOf(disk: Disk | undefined, extra: { offset: number; size: number
 
 /** Carved hits shown in the same table as Quick Scan results; the folder groups them by type. */
 function carvedAsFiles(o: DeepScanOutcome): FoundFile[] {
-  return o.files.map((f) => ({ id: f.offset, name: `f${Math.floor(f.offset / 512)}.${f.ext}`, dir: f.ext, size: f.size, modified: null, deleted: !f.exists, chance: "unknown" }));
+  return o.files.map((f) => ({ id: f.offset, name: `f${Math.floor(f.offset / 512)}.${f.ext}`, dir: f.ext, size: f.size, modified: null, deleted: !f.exists, chance: "unknown", hash: f.hash }));
 }
 
 export function Recovery() {
@@ -106,6 +107,9 @@ export function Recovery() {
   const [scannedMode, setScannedMode] = useState<Mode>("quick");
   const [query, setQuery] = useState("");
   const [sizeSort, setSizeSort] = useState<"desc" | "asc" | null>(null);
+  /** "all", a Kind, or "ext:<ext>" */
+  const [typeFilter, setTypeFilter] = useState("all");
+  const [hideDupes, setHideDupes] = useState(true);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [dest, setDest] = useState("");
   const [recovered, setRecovered] = useState<RecoverOutcome | null>(null);
@@ -205,6 +209,7 @@ export function Recovery() {
     setRecovered(null);
     setSelected(new Set());
     setPreview(null);
+    setTypeFilter("all");
     const source = sourceOf(disk);
     const r =
       mode === "quick"
@@ -262,6 +267,7 @@ export function Recovery() {
       setPreview(null);
       setRecovered(null);
       setSavedSession(null);
+      setTypeFilter("all");
       useApp.getState().addLog({
         action: t(`Membuka sesi ${name}`, `Opened session ${name}`),
         status: "ok",
@@ -302,15 +308,28 @@ export function Recovery() {
   // Files that still exist are hidden unless asked for (Quick Scan only returns them when asked).
   // APFS Quick Scan only lists files that still exist (for copying off a Mac disk), so never hide them.
   const apfsList = scannedMode === "quick" && scannedVol?.fs === "APFS";
-  const shown = useMemo(() => (includeExisting || apfsList ? scan?.files ?? [] : (scan?.files ?? []).filter((f) => f.deleted)), [scan, includeExisting, apfsList]);
-  const hiddenExisting = (scan?.files.length ?? 0) - shown.length;
+  const visible = useMemo(() => (includeExisting || apfsList ? scan?.files ?? [] : (scan?.files ?? []).filter((f) => f.deleted)), [scan, includeExisting, apfsList]);
+  // Hidden copies are left out of `shown`, so they are never selected or recovered twice.
+  const shown = useMemo(() => (hideDupes ? dedupe(visible) : visible), [visible, hideDupes]);
+  const hiddenExisting = (scan?.files.length ?? 0) - visible.length;
+  const hiddenDupes = visible.length - shown.length;
+  const types = useMemo(() => {
+    const kinds = new Map<Kind, Map<string, number>>();
+    for (const f of shown) {
+      const exts = kinds.get(kindOf(f.name)) ?? new Map<string, number>();
+      kinds.set(kindOf(f.name), exts.set(extOf(f.name), (exts.get(extOf(f.name)) ?? 0) + 1));
+    }
+    return (["photo", "video", "audio", "document", "archive", "other"] as Kind[])
+      .filter((k) => kinds.has(k))
+      .map((k) => ({ kind: k, exts: [...kinds.get(k)!].sort((a, b) => b[1] - a[1]) }));
+  }, [shown]);
   const matches = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const files = shown;
-    const found = q ? files.filter((f) => `${f.dir}/${f.name}`.toLowerCase().includes(q)) : files;
+    const ofType = typeFilter === "all" ? shown : shown.filter((f) => (typeFilter.startsWith("ext:") ? `ext:${extOf(f.name)}` : kindOf(f.name)) === typeFilter);
+    const found = q ? ofType.filter((f) => `${f.dir}/${f.name}`.toLowerCase().includes(q)) : ofType;
     // Sorted before the row cap, so "largest first" shows the largest of all matches.
     return sizeSort ? [...found].sort((a, b) => (sizeSort === "asc" ? a.size - b.size : b.size - a.size)) : found;
-  }, [shown, query, sizeSort]);
+  }, [shown, query, sizeSort, typeFilter]);
   const picked = useMemo(() => shown.filter((f) => selected.has(f.id)), [shown, selected]);
   const allMatchesPicked = matches.length > 0 && matches.every((f) => selected.has(f.id));
   const destError = destProblem(dest, disk);
@@ -526,9 +545,24 @@ export function Recovery() {
             <>
               <div className="flex flex-wrap items-center gap-3">
                 <Input className="max-w-sm" placeholder={t("Cari nama atau folder…", "Search name or folder…")} aria-label={t("Cari file", "Search files")} value={query} onChange={(e) => setQuery(e.target.value)} />
+                <select className="h-9 rounded-md border bg-transparent px-2 text-sm dark:bg-input/30" aria-label={t("Jenis file", "File type")} value={typeFilter}
+                  onChange={(e) => setTypeFilter(e.target.value)}>
+                  <option value="all">{t("Semua jenis", "All types")} ({shown.length.toLocaleString(locale())})</option>
+                  {types.map(({ kind, exts }) => [
+                    <option key={kind} value={kind}>{kindLabel(kind)} ({exts.reduce((s, [, n]) => s + n, 0).toLocaleString(locale())})</option>,
+                    ...exts.map(([e, n]) => (
+                      <option key={`ext:${e}`} value={`ext:${e}`}>{"   "}{e ? `.${e}` : t("tanpa ekstensi", "no extension")} ({n.toLocaleString(locale())})</option>
+                    )),
+                  ])}
+                </select>
+                <label className="flex items-center gap-2 text-sm">
+                  <input type="checkbox" className="accent-primary" checked={hideDupes} onChange={(e) => setHideDupes(e.target.checked)} />
+                  {t("Sembunyikan duplikat", "Hide duplicates")}
+                </label>
                 <span className="text-sm text-muted-foreground">
                   {t(`${matches.length.toLocaleString(locale())} dari ${shown.length.toLocaleString(locale())} file`, `${matches.length.toLocaleString(locale())} of ${shown.length.toLocaleString(locale())} files`)}
                   {hiddenExisting > 0 && t(` · ${hiddenExisting.toLocaleString(locale())} file yang masih ada disembunyikan`, ` · ${hiddenExisting.toLocaleString(locale())} existing file(s) hidden`)}
+                  {hiddenDupes > 0 && t(` · ${hiddenDupes.toLocaleString(locale())} duplikat disembunyikan`, ` · ${hiddenDupes.toLocaleString(locale())} duplicate(s) hidden`)}
                   {matches.length > MAX_ROWS && t(` · menampilkan ${MAX_ROWS} pertama, persempit dengan pencarian`, ` · showing the first ${MAX_ROWS}, narrow it down with search`)}
                 </span>
               </div>
