@@ -301,7 +301,9 @@ fn allocations(r: &mut dyn BlockReader, ranges: &[(u64, u64)]) -> Vec<Allocation
 }
 
 /// `found` in progress counts only deleted files (not `exists`).
-pub fn scan(r: &mut dyn BlockReader, ranges: &[(u64, u64)], ctl: &Control, mut on_progress: impl FnMut(&Progress)) -> Outcome {
+/// `types`: extensions to keep (empty = all). Other types are still measured and skipped, so
+/// their insides (a JPEG in a PDF or DOCX) never turn up as separate files.
+pub fn scan(r: &mut dyn BlockReader, types: &[String], ranges: &[(u64, u64)], ctl: &Control, mut on_progress: impl FnMut(&Progress)) -> Outcome {
     let ss = r.sector_size() as u64;
     let allocs = allocations(r, ranges);
     let mut c = Cursor::new(r);
@@ -333,17 +335,19 @@ pub fn scan(r: &mut dyn BlockReader, ranges: &[(u64, u64)], ctl: &Control, mut o
                 let i = (pos - off) as usize;
                 let h: [u8; 16] = chunk[i..i + 16].try_into().unwrap();
                 if let Some((size, ext)) = measure(&mut c, pos, &h) {
-                    let exists = allocs.iter().find_map(|a| a.in_use(pos)).unwrap_or(false);
-                    p.found += !exists as usize;
-                    let k = size.min(4096) as usize;
-                    let mut h = DefaultHasher::new();
-                    if i + k <= n as usize {
-                        chunk[i..i + k].hash(&mut h);
-                    } else {
-                        let b = c.get(pos, k);
-                        b[..b.len().min(k)].hash(&mut h);
+                    if types.is_empty() || types.iter().any(|t| t == ext) {
+                        let exists = allocs.iter().find_map(|a| a.in_use(pos)).unwrap_or(false);
+                        p.found += !exists as usize;
+                        let k = size.min(4096) as usize;
+                        let mut h = DefaultHasher::new();
+                        if i + k <= n as usize {
+                            chunk[i..i + k].hash(&mut h);
+                        } else {
+                            let b = c.get(pos, k);
+                            b[..b.len().min(k)].hash(&mut h);
+                        }
+                        files.push(Carved { offset: pos, size, ext, exists, hash: h.finish() >> 11 });
                     }
-                    files.push(Carved { offset: pos, size, ext, exists, hash: h.finish() >> 11 });
                     next_free = pos + size;
                     pos = next_free.div_ceil(ss) * ss;
                 } else {
@@ -487,7 +491,7 @@ mod tests {
     fn finds_each_type_with_exact_length() {
         let files = [(4096, jpg()), (65536, png()), (100 * 512, docx()), (300 * 512, mp4()), (400 * 512, pdf()), ((1 << 20) - 512, wav())];
         let mut r = disk(&files);
-        let o = scan(&mut r, &[], &Control::default(), |_| {});
+        let o = scan(&mut r, &[], &[], &Control::default(), |_| {});
         let got: Vec<_> = o.files.iter().map(|f| (f.offset as usize, f.size as usize, f.ext)).collect();
         let mut want: Vec<_> = files.iter().zip(["jpg", "png", "docx", "mp4", "pdf", "wav"]).map(|((at, f), e)| (*at, f.len(), e)).collect();
         want.sort();
@@ -499,12 +503,26 @@ mod tests {
     fn copies_of_one_file_share_a_hash() {
         // second copy straddles the 1 MiB sweep chunk, so its head comes from the cursor
         let mut r = disk(&[(4096, jpg()), ((1 << 20) - 512, jpg()), (2 << 20, png())]);
-        let o = scan(&mut r, &[], &Control::default(), |_| {});
+        let o = scan(&mut r, &[], &[], &Control::default(), |_| {});
         let h: Vec<_> = o.files.iter().map(|f| f.hash).collect();
         assert_eq!(h.len(), 3);
         assert_eq!(h[0], h[1]);
         assert_ne!(h[0], h[2]);
         assert!(h.iter().all(|h| *h < 1 << 53));
+    }
+
+    #[test]
+    fn only_chosen_types_are_kept_and_skipped_files_hide_their_insides() {
+        let mut pdf_with_jpg = b"%PDF-1.4\n".to_vec();
+        pdf_with_jpg.resize(512, b' ');
+        pdf_with_jpg.extend(jpg()); // on a sector boundary, so the sweep would see it if the PDF were not skipped
+        pdf_with_jpg.extend(b"\nendstream\n%%EOF\n");
+        let mut r = disk(&[(4096, jpg()), (16384, pdf_with_jpg), (65536, png())]);
+        let mut last = Progress::default();
+        let o = scan(&mut r, &["jpg".into()], &[], &Control::default(), |p| last = p.clone());
+        let got: Vec<_> = o.files.iter().map(|f| (f.offset, f.ext)).collect();
+        assert_eq!(got, [(4096, "jpg")]);
+        assert_eq!(last.found, 1);
     }
 
     #[test]
@@ -519,7 +537,7 @@ mod tests {
         let mut zip_inner = docx_with(8); // descriptor entry: found by searching for the end record
         zip_inner[512..516].copy_from_slice(b"PK\x03\x04"); // next entry's local header on a boundary
         let mut r = disk(&[(4096, cut), (4096 + 1024, png()), (16384, pdf_with_jpg.clone()), (32768, zip_inner.clone())]);
-        let o = scan(&mut r, &[], &Control::default(), |_| {});
+        let o = scan(&mut r, &[], &[], &Control::default(), |_| {});
         let got: Vec<_> = o.files.iter().map(|f| (f.offset as usize, f.size as usize, f.ext)).collect();
         assert_eq!(got, [(4096 + 1024, png().len(), "png"), (16384, pdf_with_jpg.len(), "pdf"), (32768, zip_inner.len(), "docx")]);
     }
@@ -534,7 +552,7 @@ mod tests {
         r.data[base + 10 * CLUSTER..][..jpg().len()].copy_from_slice(&jpg());
         r.data[base + 20 * CLUSTER..][..png().len()].copy_from_slice(&png());
         let mut last = Progress::default();
-        let o = scan(&mut r, &[(base as u64, vol.len() as u64)], &Control::default(), |p| last = p.clone());
+        let o = scan(&mut r, &[], &[(base as u64, vol.len() as u64)], &Control::default(), |p| last = p.clone());
         let got: Vec<_> = o.files.iter().map(|f| ((f.offset as usize - base) / CLUSTER, f.ext, f.exists)).collect();
         assert_eq!(got, [(10, "jpg", true), (20, "png", false)]);
         assert_eq!(last.found, 1, "progress counts deleted files only");
@@ -545,14 +563,14 @@ mod tests {
         let mut broken = png();
         broken.truncate(500); // IEND never comes: noise follows
         let mut r = disk(&[(4096, broken), (8192, b"RIFF\x10\0\0\0JUNK".to_vec()), (12288, vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x01])]);
-        assert!(scan(&mut r, &[], &Control::default(), |_| {}).files.is_empty());
+        assert!(scan(&mut r, &[], &[], &Control::default(), |_| {}).files.is_empty());
     }
 
     #[test]
     fn range_progress_and_recover_copy() {
         let mut r = disk(&[(2 << 20, jpg()), (3 << 20, png())]);
         let mut last = Progress::default();
-        let o = scan(&mut r, &[(2 << 20, 1 << 20)], &Control::default(), |p| last = p.clone());
+        let o = scan(&mut r, &[], &[(2 << 20, 1 << 20)], &Control::default(), |p| last = p.clone());
         assert_eq!(o.files.len(), 1, "png lies outside the range");
         assert_eq!((last.done_bytes, last.total_bytes, last.found), (1 << 20, 1 << 20, 1));
 

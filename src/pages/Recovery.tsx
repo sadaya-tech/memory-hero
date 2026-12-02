@@ -43,6 +43,9 @@ interface Volume {
 
 type Mode = "quick" | "deep";
 
+/** What Deep Scan (src-tauri/src/carve.rs) can find, as the extensions it reports. */
+const DEEP_TYPES = ["jpg", "png", "webp", "pdf", "docx", "xlsx", "pptx", "zip", "mp4", "mov", "avi", "wav"];
+
 /** `Disk.number` of an image file opened as the source; its path is kept in `serial`. */
 const IMAGE = -1;
 
@@ -97,6 +100,7 @@ export function Recovery() {
   const [volKey, setVolKey] = useState<string | undefined>(lost ? String(lost.offset) : undefined);
   const vol = volumes.find((v) => v.key === volKey) ?? volumes.find((v) => v.fs === "NTFS") ?? volumes[0];
   const [includeExisting, setIncludeExisting] = useState(false);
+  const [deepTypes, setDeepTypes] = useState<string[]>(DEEP_TYPES);
 
   const [phase, setPhase] = useState<"idle" | "scanning" | "recovering">("idle");
   const [paused, setPaused] = useState(false);
@@ -217,7 +221,7 @@ export function Recovery() {
             invoke<QuickScanOutcome>("quick_scan", { source, offset: vol.offset, size: vol.size, includeExisting }),
           )
         : await job("scanning", `Deep Scan ${sourceName(disk)}`, async () => {
-            const o = await invoke<DeepScanOutcome>("deep_scan", { source, ranges: vol.key === "all" ? [] : [[vol.offset, vol.size]] });
+            const o = await invoke<DeepScanOutcome>("deep_scan", { source, ranges: vol.key === "all" ? [] : [[vol.offset, vol.size]], types: deepTypes });
             return { ...o, files: carvedAsFiles(o) };
           });
     if (r) {
@@ -425,9 +429,31 @@ export function Recovery() {
           </label>
         </div>
         {mode === "deep" && vol && (
-          <p className="mt-3 text-sm text-muted-foreground">
-            {t("Jenis yang dicari", "File types")}: JPG, PNG, PDF, DOCX, XLSX, PPTX, ZIP, MP4, MOV, AVI, WAV, WEBP. {t("Perkiraan", "About")} {formatDuration(vol.size / ASSUMED_BYTES_PER_SEC)}.
-          </p>
+          <fieldset className="mt-4 text-sm" disabled={phase !== "idle"}>
+            <legend>{t("Jenis yang dicari", "File types to find")}</legend>
+            <div className="mt-2 flex flex-wrap gap-x-4 gap-y-2">
+              <label className="flex items-center gap-1.5 font-medium">
+                <input type="checkbox" className="accent-primary" checked={deepTypes.length === DEEP_TYPES.length}
+                  onChange={(e) => setDeepTypes(e.target.checked ? DEEP_TYPES : [])} />
+                {t("Semua", "All")}
+              </label>
+              {DEEP_TYPES.map((e) => (
+                <label key={e} className="flex items-center gap-1.5">
+                  <input type="checkbox" className="accent-primary" checked={deepTypes.includes(e)}
+                    onChange={(ev) => setDeepTypes(ev.target.checked ? DEEP_TYPES.filter((x) => x === e || deepTypes.includes(x)) : deepTypes.filter((x) => x !== e))} />
+                  {e.toUpperCase()}
+                </label>
+              ))}
+            </div>
+            <p className="mt-2 text-muted-foreground">
+              {deepTypes.length === 0
+                ? t("Pilih minimal satu jenis file.", "Choose at least one file type.")
+                : t(
+                    `Perkiraan ${formatDuration(vol.size / ASSUMED_BYTES_PER_SEC)}. Seluruh area tetap dibaca, jadi memilih lebih sedikit jenis tidak mempercepat pemindaian, tapi hasilnya lebih ringkas.`,
+                    `About ${formatDuration(vol.size / ASSUMED_BYTES_PER_SEC)}. The whole area is still read, so fewer types do not make the scan faster, but the results are shorter.`,
+                  )}
+            </p>
+          </fieldset>
         )}
         {disk && !volumes.length && (
           <p className="mt-3 text-sm text-muted-foreground">
@@ -481,7 +507,7 @@ export function Recovery() {
         </label>
         {phase === "idle" && (
           <div className="mt-4 flex items-center gap-3">
-            <Button onClick={startScan} disabled={!isTauri() || !vol}>
+            <Button onClick={startScan} disabled={!isTauri() || !vol || (mode === "deep" && deepTypes.length === 0)}>
               <FileSearch aria-hidden />
               {scan ? t("Pindai lagi", "Scan again") : mode === "quick" ? t("Mulai Quick Scan", "Start Quick Scan") : t("Mulai Deep Scan", "Start Deep Scan")}
             </Button>

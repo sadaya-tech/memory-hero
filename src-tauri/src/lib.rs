@@ -285,10 +285,10 @@ async fn recover_files(
     .await
 }
 
-/// Deep Scan: `ranges` as for scan_partitions (empty = whole disk).
+/// Deep Scan: `ranges` as for scan_partitions (empty = whole disk); `types` extensions to keep (empty = all).
 #[tauri::command]
-async fn deep_scan(app: AppHandle, job: State<'_, ScanJob>, source: Source, ranges: Vec<(u64, u64)>) -> Result<carve::Outcome, String> {
-    run_job(app, job, source, move |r, ctl, emit| Ok(carve::scan(r, &ranges, ctl, emit))).await
+async fn deep_scan(app: AppHandle, job: State<'_, ScanJob>, source: Source, ranges: Vec<(u64, u64)>, types: Vec<String>) -> Result<carve::Outcome, String> {
+    run_job(app, job, source, move |r, ctl, emit| Ok(carve::scan(r, &types, &ranges, ctl, emit))).await
 }
 
 #[tauri::command]
